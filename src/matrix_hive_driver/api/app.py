@@ -3,7 +3,9 @@ from __future__ import annotations
 import uuid
 from dataclasses import asdict
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from matrix_hive_driver.api.schemas import (
     ArtifactModel,
@@ -12,6 +14,7 @@ from matrix_hive_driver.api.schemas import (
     RunStatusModel,
     WorkGraphRunRequestModel,
 )
+from matrix_hive_driver.driver.bound import BoundDriver
 from matrix_hive_driver.driver.config import settings
 from matrix_hive_driver.driver.errors import (
     BudgetExceeded,
@@ -42,7 +45,9 @@ def health() -> dict:
 
 
 @app.post("/runs", response_model=dict)
-def create_run(req: RunRequestModel) -> dict:
+def create_run(req: RunRequestModel, request: Request) -> dict:
+    if _profile(request) is not None:
+        raise HTTPException(status_code=405, detail="unsupported profile operation")
     try:
         pg = PolicyGrant(**req.policy_grant.model_dump())
         bg = BudgetGrant(**req.budget_grant.model_dump())
@@ -65,8 +70,30 @@ def create_run(req: RunRequestModel) -> dict:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
+def _profile(request: Request, job: str = "") -> BoundDriver | None:
+    profiles = request.headers.getlist("X-Matrix-Profile")
+    bound = getattr(request.state, "bound_driver", None)
+    if not profiles and not job.startswith("bnd_") and bound is None:
+        return None
+    if profiles and profiles != ["hello-v1"]:
+        raise HTTPException(status_code=406, detail="unsupported driver profile")
+    if not profiles or not isinstance(bound, BoundDriver):
+        raise HTTPException(status_code=403, detail="authenticated driver scope required")
+    return bound
+
+
 @app.post("/v2/runs", response_model=dict)
-def create_workgraph_run(req: WorkGraphRunRequestModel) -> dict:
+async def create_workgraph_run(req: WorkGraphRunRequestModel, request: Request) -> dict:
+    bound = _profile(request)
+    if bound is not None:
+        try:
+            return await run_in_threadpool(bound.submit_projection, await request.json())
+        except (KeyError, PermissionError, ValueError, TypeError, DriverError) as exc:
+            raise HTTPException(status_code=403, detail="dispatch rejected") from exc
+    return await run_in_threadpool(_legacy_workgraph, req)
+
+
+def _legacy_workgraph(req: WorkGraphRunRequestModel) -> dict:
     try:
         pg = PolicyGrant(**req.policy_grant.model_dump())
         bg = BudgetGrant(**req.budget_grant.model_dump())
@@ -88,7 +115,13 @@ def create_workgraph_run(req: WorkGraphRunRequestModel) -> dict:
 
 
 @app.get("/runs/{run_id}", response_model=RunStatusModel)
-def get_status(run_id: str) -> RunStatusModel:
+def get_status(run_id: str, request: Request) -> RunStatusModel | JSONResponse:
+    bound = _profile(request, run_id)
+    if bound is not None:
+        try:
+            return JSONResponse(bound.status(run_id))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="unknown job") from exc
     try:
         s = driver.status(run_id)
         return RunStatusModel(**asdict(s))
@@ -97,7 +130,9 @@ def get_status(run_id: str) -> RunStatusModel:
 
 
 @app.get("/runs/{run_id}/events", response_model=list[DriverEventModel])
-def get_events(run_id: str) -> list[DriverEventModel]:
+def get_events(run_id: str, request: Request) -> list[DriverEventModel]:
+    if _profile(request, run_id) is not None:
+        raise HTTPException(status_code=405, detail="unsupported profile operation")
     try:
         return [DriverEventModel(**asdict(ev)) for ev in driver.stream_events(run_id)]
     except DriverError as e:
@@ -105,7 +140,13 @@ def get_events(run_id: str) -> list[DriverEventModel]:
 
 
 @app.get("/runs/{run_id}/artifacts", response_model=list[ArtifactModel])
-def get_artifacts(run_id: str) -> list[ArtifactModel]:
+def get_artifacts(run_id: str, request: Request) -> list[ArtifactModel] | JSONResponse:
+    bound = _profile(request, run_id)
+    if bound is not None:
+        try:
+            return JSONResponse(bound.artifacts(run_id))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="unknown job") from exc
     try:
         arts = driver.artifacts(run_id)
         return [ArtifactModel(**asdict(a)) for a in arts]
@@ -114,7 +155,14 @@ def get_artifacts(run_id: str) -> list[ArtifactModel]:
 
 
 @app.post("/runs/{run_id}/cancel", response_model=dict)
-def cancel(run_id: str) -> dict:
+def cancel(run_id: str, request: Request) -> dict | JSONResponse:
+    bound = _profile(request, run_id)
+    if bound is not None:
+        try:
+            bound.cancel(run_id)
+            return {"ok": True}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="unknown job") from exc
     try:
         driver.cancel(run_id)
         return {"ok": True}
@@ -123,7 +171,9 @@ def cancel(run_id: str) -> dict:
 
 
 @app.post("/runs/{run_id}/rollback", response_model=dict)
-def rollback(run_id: str) -> dict:
+def rollback(run_id: str, request: Request) -> dict:
+    if _profile(request, run_id) is not None:
+        raise HTTPException(status_code=405, detail="unsupported profile operation")
     try:
         driver.rollback(run_id)
         return {"ok": True}
