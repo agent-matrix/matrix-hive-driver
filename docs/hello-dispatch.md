@@ -46,3 +46,11 @@ python -m pytest -q tests/test_lm_driver_receipts.py tests/integration/test_livi
 ```
 
 The joint case interrupts the reply after a real pinned hello call and the Runtime receipt. It reopens the databases, repeats submission and settlement, and asserts one invocation. Operator authentication and sandbox attestation are fixtures. The subprocess itself runs in an isolated network namespace. An absent independent proof deliberately leaves the OS verdict uncertain.
+
+## Opt-in loopback gateway
+
+`matrix_hive_driver.api.pilot_gateway` supplies the resolver, worker and isolation ports. The gateway is off unless `MATRIX_PILOT_TOKEN` (32 characters or more) is set. Setting it without the other variables stops the service at startup. Requests must come from loopback, carry the token as a bearer and send `X-Matrix-Profile: hello-v1`. Other requests keep their existing behavior.
+
+For each task the gateway reads the policy record from Guardian and the reservation from Treasury, asks Guardian to authorize the exact task, compares the graph with Architect's recorded binding and claims the unit. Grants sent by a caller are never used. MatrixLab makes the one isolated call. If its reply is lost after the claim, the job stays pending for reconciliation and is never repeated.
+
+Set `MATRIX_PILOT_DB`, `MATRIX_PILOT_TENANT`, `MATRIX_PILOT_WORKSPACE`, `MATRIX_PILOT_WORKER_ID`, `MATRIX_PILOT_STOP_FILE` and the URLs `MATRIX_PILOT_GUARDIAN_URL`, `MATRIX_PILOT_TREASURY_URL`, `MATRIX_PILOT_ARCHITECT_URL` and `MATRIX_PILOT_LAB_URL`. Each service can have its own `MATRIX_PILOT_<SERVICE>_TOKEN`. Seeing the stop file fences the scope permanently. Native Hive dispatch stays disabled.

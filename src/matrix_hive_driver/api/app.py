@@ -190,3 +190,8 @@ def main() -> None:
         port=settings.driver_port,
         reload=False,
     )
+
+
+from matrix_hive_driver.api.pilot_gateway import install as _install_pilot_gateway  # noqa: E402
+
+PILOT_ENABLED = _install_pilot_gateway(app)  # Off unless MATRIX_PILOT_TOKEN is set
